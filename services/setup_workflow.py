@@ -1,6 +1,8 @@
 import os
 from dotenv import load_dotenv
 
+from src import workflow
+
 
 os.environ["HF_HOME"] = "E:/study/AIP_capstone/capstone/models/hf_cache"
 os.environ["TRANSFORMERS_CACHE"] = "E:/study/AIP_capstone/capstone/models/hf_cache"
@@ -13,11 +15,20 @@ from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.llms.huggingface import HuggingFaceLLM
 from src.workflow import FoodRecommendationWorkflow
 from huggingface_hub import login
-
+import gc
+import torch
 
 load_dotenv()
 HF_TOKEN = os.getenv("HF_TOKEN")
-login(token=HF_TOKEN)
+
+# Không crash nếu token sai: chỉ log và tiếp tục (local model paths vẫn dùng được)
+try:
+    if HF_TOKEN:
+        login(token=HF_TOKEN)
+    else:
+        print("HF_TOKEN not set — skipping HF login")
+except Exception as e:
+    print(f"Warning: HF login failed: {e}")
 
 
 def load_llm(model_name_or_path: str):
@@ -29,6 +40,7 @@ def load_llm(model_name_or_path: str):
         max_new_tokens=512,
         generate_kwargs={"temperature": 0.7, "do_sample": True},
         device_map="cuda",
+        # nếu cần giảm bộ nhớ: thêm low_cpu_mem_usage=True / torch_dtype=torch.float16
     )
 
 
@@ -68,7 +80,7 @@ def setup_workflow(
 
     # 3. Tạo VectorStore và Embedding model
     embed_model = HuggingFaceEmbedding(
-        model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2" # Thay đổi embedding model
+        model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"  # Thay đổi embedding model
     )
     vector_store = ChromaVectorStore(chroma_collection=collection)
 
@@ -84,3 +96,39 @@ def setup_workflow(
     print("Workflow setup complete!")
 
     return workflow
+
+
+def unload_workflow(workflow):
+    """
+    Giải phóng tài nguyên giữ bởi workflow (xóa model/index/retriever, giải phóng VRAM/RAM)
+    Gọi hàm này sau khi finished hoặc trước khi tải model khác.
+    """
+    try:
+        # xóa tham chiếu tới llm (wrapper)
+        if hasattr(workflow, "llm"):
+            try:
+                del workflow.llm
+            except Exception:
+                pass
+        if hasattr(workflow, "index"):
+            try:
+                del workflow.index
+            except Exception:
+                pass
+        if hasattr(workflow, "retriever"):
+            try:
+                del workflow.retriever
+            except Exception:
+                pass
+    finally:
+        gc.collect()
+        try:
+            torch.cuda.empty_cache()
+            # thu gom IPC nếu cần
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()
+        except Exception:
+            pass
+
+
+unload_workflow(workflow)
